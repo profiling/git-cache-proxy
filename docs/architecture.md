@@ -60,12 +60,24 @@ anything git-receive-pack  -> 403 (read-only)
 Concurrent clients for the same repo are serialized so a burst triggers a single
 upstream fetch; a short TTL coalesces repeated requests.
 
-`--on-demand-fetch` (opt-in, default off) removes step 2's full-ref fetch from
-the `GET` path: it only clones a missing mirror, never fetches an existing one
-on a TTL. Ref discovery and listing then always read the mirror as it stands;
-keeping it fresh is left to `--refresh-interval-seconds` or to a `POST` that
-needs an uncached SHA, which still backfills under the same per-repo lock as
-before. See [issue #96](https://github.com/rolandjitsu/git-cache-proxy/issues/96).
+`--on-demand-fetch` (opt-in, default off) has two effects, both inert by
+default:
+
+1. It removes step 2's full-ref fetch from the `GET` path: it only clones a
+   missing mirror, never fetches an existing one on a TTL. Ref discovery and
+   listing then always read the mirror as it stands; keeping it fresh is left
+   to `--refresh-interval-seconds` or to a `POST` that needs an uncached SHA,
+   which still backfills under the same per-repo lock as before.
+2. It lets a cache-hit request - `GET` under (1), or any `POST` whose `want`s
+   are already local - skip the per-repo fetch/refresh lock entirely, so it
+   never queues behind an unrelated same-repo clone, full-ref fetch, or
+   background refresh. A mirror-lifetime lease (separate from that lock)
+   still protects the read against a concurrent eviction/replacement; it is
+   acquired once and carried through to the serve step, not re-derived, so
+   there is no gap between the cache-hit check and serving. A miss on either
+   check is not authoritative and falls through to the normal locked path.
+
+See [issue #96](https://github.com/rolandjitsu/git-cache-proxy/issues/96).
 
 Upstream clone/fetch retries recognized transient network failures up to three
 times after the first attempt, waiting 1, 2, then 4 seconds. This includes TLS

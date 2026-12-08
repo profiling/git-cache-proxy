@@ -101,6 +101,12 @@ pub struct GitConfig {
     pub pack_window_memory: Option<String>,
     /// Background refresh of recently used mirrors (`None` = disabled).
     pub refresh: Option<RefreshConfig>,
+    /// See `Config::on_demand_fetch`. Off by default: `ensure_fresh` always
+    /// takes `fetch_lock`, exactly as before this option existed. On, a
+    /// cache-hit request (`!want_fetch`, already-local wants) skips it. Scoped
+    /// to this one config bit rather than any request-level signal - an empty
+    /// `want` set is not by itself grounds for the fast path.
+    pub on_demand_fetch: bool,
 }
 
 /// Settings for [`GitCache::start_refresh`]. Callers validate them with
@@ -141,6 +147,17 @@ struct RepoSlot {
     /// e.g. across a spawned task streaming a packfile. See #96.
     readers: Arc<tokio::sync::RwLock<()>>,
 }
+
+/// An owned hold on [`RepoSlot::readers`], proving the mirror directory will
+/// not be renamed away by `evict` for as long as it is alive. `ensure_fresh`'s
+/// internal, lock-free variant acquires this once - while `fetch_lock` (slow
+/// path) or its own `readers` read (fast path) is still held, so there is no
+/// gap for `evict` to slip into - and the caller carries it through
+/// `advertise_refs`/`upload_pack_rpc` instead of letting each acquire its own,
+/// which would reopen exactly that gap between the check and the serve. See
+/// #96.
+#[allow(dead_code)] // held only for its `Drop`, never read
+pub struct MirrorLease(tokio::sync::OwnedRwLockReadGuard<()>);
 
 #[derive(Default)]
 struct RefreshState {
@@ -490,6 +507,25 @@ impl GitCache {
         body: &[u8],
         cred: Option<&str>,
     ) -> Result<CacheOutcome> {
+        let (outcome, _lease) = self
+            .ensure_fresh_leased(repo, want_fetch, body, cred)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Like `ensure_fresh`, but also returns a [`MirrorLease`] proving the
+    /// mirror will not be evicted out from under the caller. Production
+    /// serving (`advertise_refs`/`upload_pack_rpc` via their `_leased`
+    /// variants) must use this and carry the lease through to the serve call,
+    /// rather than calling `ensure_fresh` and re-deriving a lease afterwards -
+    /// that gap is exactly what let `evict` race a reader before. See #96.
+    pub async fn ensure_fresh_leased(
+        &self,
+        repo: &RepoRef,
+        want_fetch: bool,
+        body: &[u8],
+        cred: Option<&str>,
+    ) -> Result<(CacheOutcome, MirrorLease)> {
         let track_use = self.cfg.refresh.is_some();
         let mut owner = self.clone();
         owner.shutdown = self.shutdown.child_token();
@@ -497,7 +533,7 @@ impl GitCache {
         let owner_repo = repo.clone();
         let wants = parse_wants(body);
         let cred = cred.map(str::to_owned);
-        let outcome = self
+        let result = self
             .owners
             .spawn(async move {
                 owner
@@ -509,7 +545,7 @@ impl GitCache {
         if track_use {
             self.record_client_use(repo, Instant::now()).await;
         }
-        Ok(outcome)
+        Ok(result)
     }
 
     async fn ensure_fresh_owned(
@@ -518,7 +554,7 @@ impl GitCache {
         want_fetch: bool,
         wants: &HashSet<String>,
         cred: Option<&str>,
-    ) -> Result<CacheOutcome> {
+    ) -> Result<(CacheOutcome, MirrorLease)> {
         let slot = self.slot(&repo.name).await;
         // Mark the repo used on every request - a served cache hit counts as much as
         // a fetch - so the eviction index keeps a truthful last-access ordering.
@@ -526,23 +562,26 @@ impl GitCache {
             idx.touch(&repo.name);
         }
 
-        // Fast path: a request that does not itself need a full-ref fetch
-        // (`!want_fetch`, e.g. an on-demand-fetch `GET` or any `POST`) and whose
-        // wants are already present never needs `fetch_lock` at all, so it never
-        // waits behind an unrelated same-repo clone, full-ref fetch, or
-        // background refresh holding that lock - only the short-lived mirror
-        // `readers` guard, which only excludes eviction. A miss here is not
+        // Fast path, opt-in only (`Config::on_demand_fetch`): a request that does
+        // not itself need a full-ref fetch (`!want_fetch`) and whose wants are
+        // already present never needs `fetch_lock` at all, so it never waits
+        // behind an unrelated same-repo clone, full-ref fetch, or background
+        // refresh holding that lock. The lease is acquired first and carried
+        // into the `Ok` return, so there is no gap between this check and the
+        // caller's serve step for `evict` to slip into. A miss here is not
         // authoritative (the mirror may not exist yet, or an object may be
         // missing): it falls through to the locked, double-checked slow path
-        // below rather than failing. See #96.
-        if !want_fetch {
-            let _readers_guard = slot.readers.read().await;
+        // below rather than failing. An empty `wants` set alone never grants
+        // this - `on_demand_fetch` must also be on. See #96.
+        if self.cfg.on_demand_fetch && !want_fetch {
+            let lease = MirrorLease(slot.readers.clone().read_owned().await);
             if repo.cache_dir.join("HEAD").exists()
                 && (wants.is_empty()
                     || matches!(self.missing_oids(repo, wants).await, Ok(m) if m.is_empty()))
             {
-                return Ok(CacheOutcome::Cached);
+                return Ok((CacheOutcome::Cached, lease));
             }
+            drop(lease);
         }
 
         let mut last = tokio::select! {
@@ -583,20 +622,44 @@ impl GitCache {
                 tracing::warn!(repo, error, "ensure wanted oids failed");
             }
         }
-        Ok(outcome)
+        // Acquired last, while `last` (fetch_lock) is still held: no gap
+        // between dropping fetch_lock and the caller's serve step. See #96.
+        let lease = MirrorLease(slot.readers.clone().read_owned().await);
+        Ok((outcome, lease))
     }
 
     /// `git upload-pack --advertise-refs`, wrapped with the smart-HTTP service
     /// header - i.e. the `GET .../info/refs?service=git-upload-pack` body.
+    /// Acquires its own [`MirrorLease`] - fine for a standalone call, but
+    /// production serving should use `advertise_refs_leased` with the lease
+    /// from `ensure_fresh_leased` so there is no gap between the two. See #96.
     pub async fn advertise_refs(
         &self,
         repo: &RepoRef,
         git_protocol: Option<&str>,
     ) -> Result<Bytes> {
+        let lease = MirrorLease(
+            self.slot(&repo.name)
+                .await
+                .readers
+                .clone()
+                .read_owned()
+                .await,
+        );
+        self.advertise_refs_leased(repo, git_protocol, lease).await
+    }
+
+    /// Like `advertise_refs`, but reuses an already-held lease instead of
+    /// acquiring its own - see `MirrorLease`.
+    pub async fn advertise_refs_leased(
+        &self,
+        repo: &RepoRef,
+        git_protocol: Option<&str>,
+        lease: MirrorLease,
+    ) -> Result<Bytes> {
         // Held for the whole read so `evict` cannot rename the mirror away
         // mid-read; see `RepoSlot::readers`.
-        let slot = self.slot(&repo.name).await;
-        let _readers_guard = slot.readers.read().await;
+        let _lease = lease;
         let mut cmd = self.local_cmd(git_protocol);
         cmd.arg("upload-pack")
             .arg("--stateless-rpc")
@@ -631,11 +694,36 @@ impl GitCache {
     /// `POST .../git-upload-pack` response (the packfile). The request `body`
     /// (the client's want/have negotiation) is buffered; the response
     /// can be gigabytes, so it is streamed straight from the child's stdout.
+    /// Acquires its own [`MirrorLease`] - fine for a standalone call, but
+    /// production serving should use `upload_pack_rpc_leased` with the lease
+    /// from `ensure_fresh_leased` so there is no gap between the two. See #96.
     pub async fn upload_pack_rpc(
         &self,
         repo: &RepoRef,
         git_protocol: Option<&str>,
         body: Bytes,
+    ) -> Result<ReaderStream<TimedReader<ChildStdout>>> {
+        let lease = MirrorLease(
+            self.slot(&repo.name)
+                .await
+                .readers
+                .clone()
+                .read_owned()
+                .await,
+        );
+        self.upload_pack_rpc_leased(repo, git_protocol, body, lease)
+            .await
+    }
+
+    /// Like `upload_pack_rpc`, but reuses an already-held lease (kept alive in
+    /// the spawned task through pack-stream EOF/reap) instead of acquiring its
+    /// own - see `MirrorLease`.
+    pub async fn upload_pack_rpc_leased(
+        &self,
+        repo: &RepoRef,
+        git_protocol: Option<&str>,
+        body: Bytes,
+        lease: MirrorLease,
     ) -> Result<ReaderStream<TimedReader<ChildStdout>>> {
         let permit = match &self.upload_packs {
             Some(s) => Some(s.clone().acquire_owned().await.context("upload-pack cap")?),
@@ -643,9 +731,8 @@ impl GitCache {
         };
         // Held for the whole RPC (spawn through pack-stream EOF/reap) so `evict`
         // cannot rename the mirror away under a client mid-stream; see
-        // `RepoSlot::readers`. Owned so it can move into the task below.
-        let readers = self.slot(&repo.name).await.readers.clone();
-        let readers_guard = readers.read_owned().await;
+        // `RepoSlot::readers`.
+        let readers_guard = lease;
         // Serve duration spans the whole RPC: spawn, negotiation write, and the
         // streamed packfile, recorded when the stream reaches EOF (see `TimedReader`).
         let started = Instant::now();
@@ -2108,8 +2195,9 @@ mod tests {
     #[tokio::test]
     async fn cache_hit_ensure_fresh_skips_fetch_lock_held_by_a_concurrent_refresh() {
         let root = tempfile::tempdir().unwrap();
-        let (cache, repo) =
+        let (mut cache, repo) =
             refresh_fixture(root.path(), "printf x > started\nexec sleep 30\n").await;
+        cache.cfg.on_demand_fetch = true;
         assert!(
             std::process::Command::new("mkfifo")
                 .arg(repo.cache_dir.join("started"))
@@ -2153,6 +2241,109 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_demand_fetch_off_by_default_cache_hit_still_waits_for_fetch_lock() {
+        // Same setup as the previous test, but without opting into
+        // `on_demand_fetch`: the fast path must stay off by default for GET
+        // and POST alike, so default behavior (including for every POST,
+        // which was already `want_fetch=false` before #96) is unchanged. See
+        // the "Config::on_demand_fetch" gate in `ensure_fresh_owned`.
+        let root = tempfile::tempdir().unwrap();
+        let (cache, repo) =
+            refresh_fixture(root.path(), "printf x > started\nexec sleep 30\n").await;
+        assert!(!cache.cfg.on_demand_fetch);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(repo.cache_dir.join("started"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let worker = cache.clone();
+        let mirror = repo.clone();
+        let job = tokio::spawn(async move {
+            worker
+                .refresh_repo_with(
+                    &mirror,
+                    Duration::from_secs(10),
+                    Duration::from_secs(100),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await;
+        });
+        tokio::fs::File::open(repo.cache_dir.join("started"))
+            .await
+            .unwrap()
+            .read_exact(&mut [0])
+            .await
+            .unwrap();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            cache.ensure_fresh(&repo, false, b"", None),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "without on_demand_fetch, a cache-hit request must still wait on fetch_lock"
+        );
+
+        cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_fresh_leased_lease_prevents_eviction_between_check_and_serve() {
+        // The gap this closes: a caller that re-derives its own lease after
+        // `ensure_fresh` returns (instead of carrying the one it already got)
+        // reopens the window for `evict` to rename the mirror away between
+        // the cache-hit check and the serve step. Carrying the same lease
+        // through `advertise_refs_leased` must not have that gap. See #96.
+        let (_dir, repo, _oids) = wanted_oids_fixture();
+        let mut cfg = test_git_config();
+        cfg.on_demand_fetch = true;
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+
+        let (outcome, lease) = cache
+            .ensure_fresh_leased(&repo, false, b"", None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CacheOutcome::Cached));
+
+        let evictor = cache.clone();
+        let evict_name = repo.name.clone();
+        let evict_dir = repo.cache_dir.clone();
+        let evict = tokio::spawn(async move { evictor.evict(&evict_name, &evict_dir).await });
+        // Give the evictor a chance to run and block on the lease still held
+        // by this test, rather than racing the still-outstanding reader.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            repo.cache_dir.join("HEAD").exists(),
+            "evict must not have run while the caller's lease is held"
+        );
+
+        // The serve step reuses the same lease: it must still see the mirror
+        // intact, proving there was no gap for `evict` to exploit.
+        cache
+            .advertise_refs_leased(&repo, None, lease)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), evict)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!repo.cache_dir.join("HEAD").exists());
     }
 
     #[cfg(unix)]
