@@ -49,6 +49,8 @@ pub struct AppState {
     /// `Config::max_concurrent_requests`.
     pub max_concurrent: usize,
     pub metrics: Arc<Metrics>,
+    /// See `Config::on_demand_fetch`.
+    pub on_demand_fetch: bool,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -489,7 +491,11 @@ async fn info_refs(
     // where the clone/fetch/TTL decision is made, so it is the per-operation
     // local-vs-upstream signal (upload-pack runs with `want_fetch=false` and is
     // almost always `Cached`, which would skew the ratio).
-    match st.cache.ensure_fresh(&repo, true, &[], cred).await {
+    match st
+        .cache
+        .ensure_fresh(&repo, !st.on_demand_fetch, &[], cred)
+        .await
+    {
         Ok(outcome) => st.metrics.record_cache_outcome(outcome),
         Err(e) => {
             // In `client` mode the credential is the client's own, so an upstream

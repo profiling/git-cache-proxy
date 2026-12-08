@@ -163,6 +163,7 @@ async fn upload_pack_decodes_gzip_encoded_request() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     };
 
     // Build a minimal protocol-v2 `ls-refs` request and gzip it, exactly as a
@@ -283,6 +284,7 @@ async fn serves_want_by_sha_for_unadvertised_pull_ref() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -411,6 +413,7 @@ async fn want_by_sha_fetch_failure_is_recorded_and_degrades_gracefully() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,6 +541,7 @@ async fn want_by_sha_pins_are_capped_per_mirror() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -900,6 +904,7 @@ async fn clones_through_proxy_serves_all_refs_and_rejects_push() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1020,6 +1025,112 @@ async fn clones_through_proxy_serves_all_refs_and_rejects_push() {
         resp.starts_with("HTTP/1.1 403"),
         "expected 403 for receive-pack, got: {}",
         &resp[..resp.len().min(64)]
+    );
+
+    server.abort();
+}
+
+/// With `on_demand_fetch` on, `GET info/refs` advertises straight from an
+/// already-cloned mirror and never drives the `fetch_ttl` full-ref upstream
+/// fetch, even though `fetch_ttl` has elapsed. See #96.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_fetch_skips_info_refs_fetch_on_warm_mirror() {
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "hello\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    // fetch_ttl = 0 means "always fetch" on the old want_fetch=true path, so a
+    // flaky pass here would mean on_demand_fetch stopped suppressing it.
+    let cfg = GitConfig {
+        fetch_ttl: Duration::from_secs(0),
+        ..helpers::test_git_config()
+    };
+    let state = AppState {
+        cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: format!("file://{}", up.path().display()),
+                cache_root: cache.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: format!("file://{}", up.path().display()),
+        cache_root: cache.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+        on_demand_fetch: true,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    let dest = tempfile::tempdir().unwrap();
+    let clone_once = |dir: std::path::PathBuf| async move {
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg("-q")
+            .arg(format!("http://{addr}/repo.git"))
+            .arg(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .expect("spawn git clone")
+    };
+
+    // First clone: the mirror does not exist yet, so it still clones from
+    // upstream regardless of on_demand_fetch.
+    let out = clone_once(dest.path().join("checkout1")).await;
+    assert!(
+        out.status.success(),
+        "first clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        metrics.gather().contains(r#"op="clone""#),
+        "missing clone metric after first clone"
+    );
+
+    // Second clone: the mirror is warm and fetch_ttl=0 would normally force a
+    // full-ref fetch on info/refs. With on_demand_fetch, info/refs instead
+    // advertises straight from the mirror and no "fetch" op is recorded.
+    let out = clone_once(dest.path().join("checkout2")).await;
+    assert!(
+        out.status.success(),
+        "second clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.path().join("checkout2").join("README.md")).unwrap(),
+        "hello\n"
+    );
+    let scraped = metrics.gather();
+    assert!(
+        !scraped.contains(r#"op="fetch""#),
+        "on_demand_fetch should not drive a full-ref fetch on info/refs:\n{scraped}"
     );
 
     server.abort();
@@ -1655,6 +1766,7 @@ async fn start_proxy_with_auth(
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

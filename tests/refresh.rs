@@ -287,6 +287,7 @@ fn app_state(
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     }
 }
 

@@ -146,6 +146,7 @@ async fn main() -> Result<()> {
         max_decoded_body: (cfg.max_decoded_body_mb as usize).saturating_mul(1024 * 1024),
         max_concurrent: cfg.max_concurrent_requests,
         metrics: metrics.clone(),
+        on_demand_fetch: cfg.on_demand_fetch,
     };
 
     // Spawn the event-driven evictor and keep its handle so shutdown can stop it
