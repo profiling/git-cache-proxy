@@ -532,12 +532,26 @@ impl GitCache {
         let _cancel_on_drop = owner.shutdown.clone().drop_guard();
         let owner_repo = repo.clone();
         let wants = parse_wants(body);
+        // An empty `wants` set only ever means "no objects needed" for a `GET`
+        // (body is empty by construction - see `info_refs`) or a recognized v2
+        // `command=ls-refs` request, which lists refs and never wants objects.
+        // Any other empty-`wants` POST (an unrecognized command, or a `fetch`
+        // that happens to carry no `want` line, e.g. a `haves`-only
+        // negotiation) is not positively known to be object-free, so it must
+        // not take the lock-free path on that basis alone. See #96.
+        let empty_wants_is_safe = body.is_empty() || is_ls_refs_command(body);
         let cred = cred.map(str::to_owned);
         let result = self
             .owners
             .spawn(async move {
                 owner
-                    .ensure_fresh_owned(&owner_repo, want_fetch, &wants, cred.as_deref())
+                    .ensure_fresh_owned(
+                        &owner_repo,
+                        want_fetch,
+                        &wants,
+                        empty_wants_is_safe,
+                        cred.as_deref(),
+                    )
                     .await
             })
             .await
@@ -553,6 +567,7 @@ impl GitCache {
         repo: &RepoRef,
         want_fetch: bool,
         wants: &HashSet<String>,
+        empty_wants_is_safe: bool,
         cred: Option<&str>,
     ) -> Result<(CacheOutcome, MirrorLease)> {
         let slot = self.slot(&repo.name).await;
@@ -571,14 +586,18 @@ impl GitCache {
         // caller's serve step for `evict` to slip into. A miss here is not
         // authoritative (the mirror may not exist yet, or an object may be
         // missing): it falls through to the locked, double-checked slow path
-        // below rather than failing. An empty `wants` set alone never grants
-        // this - `on_demand_fetch` must also be on. See #96.
+        // below rather than failing. `on_demand_fetch` must be on, and an empty
+        // `wants` set only counts when `empty_wants_is_safe` positively
+        // identified the request (GET or ls-refs) rather than merely lacking a
+        // `want` line. See #96.
         if self.cfg.on_demand_fetch && !want_fetch {
             let lease = MirrorLease(slot.readers.clone().read_owned().await);
-            if repo.cache_dir.join("HEAD").exists()
-                && (wants.is_empty()
-                    || matches!(self.missing_oids(repo, wants).await, Ok(m) if m.is_empty()))
-            {
+            let cache_hit = if wants.is_empty() {
+                empty_wants_is_safe
+            } else {
+                matches!(self.missing_oids(repo, wants).await, Ok(m) if m.is_empty())
+            };
+            if cache_hit && repo.cache_dir.join("HEAD").exists() {
                 return Ok((CacheOutcome::Cached, lease));
             }
             drop(lease);
@@ -1684,6 +1703,31 @@ fn parse_wants(body: &[u8]) -> HashSet<String> {
     oids
 }
 
+/// Whether a `POST .../git-upload-pack` body is a protocol v2 `command=ls-refs`
+/// request: the first pkt-line is exactly `command=ls-refs`. v2's `fetch` and any
+/// other command, and v0/v1 (no `command=` line at all - just `want`/`have`
+/// lines), all return `false`. An empty or malformed body also returns `false`,
+/// same as any other unrecognized command. This exists so a cache-hit fast path
+/// can trust "no objects are needed" for the right reason - ls-refs lists refs
+/// and never wants objects - rather than inferring it from the request merely
+/// having no `want` lines, which a fetch request could also have (e.g. a
+/// `haves`-only negotiation) without meaning the same thing. See #96.
+fn is_ls_refs_command(body: &[u8]) -> bool {
+    if body.len() < 4 {
+        return false;
+    }
+    let Some(len) = std::str::from_utf8(&body[0..4])
+        .ok()
+        .and_then(|h| usize::from_str_radix(h, 16).ok())
+    else {
+        return false;
+    };
+    if len < 4 || len > body.len() {
+        return false;
+    }
+    matches!(&body[4..len], b"command=ls-refs" | b"command=ls-refs\n")
+}
+
 async fn refresh_loop<F, Fut>(interval: Duration, shutdown: CancellationToken, round: F)
 where
     F: Fn(Instant) -> Fut,
@@ -2290,6 +2334,75 @@ mod tests {
             outcome.is_err(),
             "without on_demand_fetch, a cache-hit request must still wait on fetch_lock"
         );
+
+        cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_wants_alone_does_not_grant_the_fast_path_only_ls_refs_does() {
+        // A `POST` with no `want` lines is ambiguous unless it is positively
+        // identified as `ls-refs` - a `fetch` command that happens to carry no
+        // `want` line (e.g. a `haves`-only negotiation) must not be treated
+        // the same way just because `parse_wants` also returns empty for it.
+        // See #96 / `is_ls_refs_command`.
+        let root = tempfile::tempdir().unwrap();
+        let (mut cache, repo) =
+            refresh_fixture(root.path(), "printf x > started\nexec sleep 30\n").await;
+        cache.cfg.on_demand_fetch = true;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(repo.cache_dir.join("started"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let worker = cache.clone();
+        let mirror = repo.clone();
+        let job = tokio::spawn(async move {
+            worker
+                .refresh_repo_with(
+                    &mirror,
+                    Duration::from_secs(10),
+                    Duration::from_secs(100),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await;
+        });
+        tokio::fs::File::open(repo.cache_dir.join("started"))
+            .await
+            .unwrap()
+            .read_exact(&mut [0])
+            .await
+            .unwrap();
+
+        // An unrecognized command with no wants: must still wait on fetch_lock.
+        let mut fetch_no_wants = pkt_line("command=fetch");
+        fetch_no_wants.extend_from_slice(b"0000");
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            cache.ensure_fresh(&repo, false, &fetch_no_wants, None),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "an empty-wants POST that is not recognized as ls-refs must not take the fast path"
+        );
+
+        // A genuine ls-refs command: takes the fast path and does not wait.
+        let ls_refs = pkt_line("command=ls-refs");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.ensure_fresh(&repo, false, &ls_refs, None),
+        )
+        .await
+        .expect("a recognized ls-refs request must not wait on fetch_lock")
+        .unwrap();
+        assert!(matches!(outcome, CacheOutcome::Cached));
 
         cache.shutdown();
         tokio::time::timeout(Duration::from_secs(5), job)
@@ -3112,7 +3225,7 @@ mod tests {
         let slot = cache.slot(&repo.name).await;
         let guard = slot.fetch_lock.lock().await;
         let wants = HashSet::new();
-        let waiter = cache.ensure_fresh_owned(&repo, true, &wants, None);
+        let waiter = cache.ensure_fresh_owned(&repo, true, &wants, false, None);
         let shutdown = async {
             cache.shutdown();
         };
@@ -3990,6 +4103,30 @@ mod tests {
         assert!(parse_wants(b"zzzz").is_empty()); // non-hex length prefix
         // A length that runs past the buffer is ignored rather than panicking.
         assert!(parse_wants(b"0099want ").is_empty());
+    }
+
+    #[test]
+    fn is_ls_refs_command_recognizes_only_the_literal_v2_command_line() {
+        assert!(is_ls_refs_command(&pkt_line("command=ls-refs")));
+        assert!(is_ls_refs_command(&pkt_line("command=ls-refs\n")));
+        // A real request has more pkt-lines after the command, which must not
+        // defeat recognition of the (always-first) command line.
+        let mut full = pkt_line("command=ls-refs");
+        full.extend_from_slice(&pkt_line("peel"));
+        full.extend_from_slice(b"0000");
+        assert!(is_ls_refs_command(&full));
+
+        assert!(!is_ls_refs_command(&pkt_line("command=fetch")));
+        assert!(!is_ls_refs_command(b""));
+        // v0/v1 negotiation has no `command=` line at all.
+        assert!(!is_ls_refs_command(&pkt_line(&format!(
+            "want {}\n",
+            "a".repeat(40)
+        ))));
+        // Malformed framing: ignored rather than panicking.
+        assert!(!is_ls_refs_command(b"xyz"));
+        assert!(!is_ls_refs_command(b"zzzz"));
+        assert!(!is_ls_refs_command(b"0099command=ls-refs"));
     }
 
     #[tokio::test]

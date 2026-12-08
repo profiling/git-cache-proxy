@@ -68,16 +68,29 @@ default:
    listing then always read the mirror as it stands; keeping it fresh is left
    to `--refresh-interval-seconds` or to a `POST` that needs an uncached SHA,
    which still backfills under the same per-repo lock as before.
-2. It lets a cache-hit request - `GET` under (1), or any `POST` whose `want`s
-   are already local - skip the per-repo fetch/refresh lock entirely, so it
-   never queues behind an unrelated same-repo clone, full-ref fetch, or
-   background refresh. A mirror-lifetime lease (separate from that lock)
-   still protects the read against a concurrent eviction/replacement; it is
+2. It lets a cache-hit request skip the per-repo fetch/refresh lock entirely,
+   so it never queues behind an unrelated same-repo clone, full-ref fetch, or
+   background refresh: `GET` under (1), a protocol v2 `POST command=ls-refs`
+   (recognized by that literal pkt-line, not merely by having no `want`
+   lines - an ambiguous `fetch` with no `want` line, e.g. a `haves`-only
+   negotiation, is not treated the same way), or any `POST` whose `want`s are
+   already local. A mirror-lifetime lease (separate from that lock) still
+   protects the read against a concurrent eviction/replacement; it is
    acquired once and carried through to the serve step, not re-derived, so
    there is no gap between the cache-hit check and serving. A miss on either
    check is not authoritative and falls through to the normal locked path.
 
-See [issue #96](https://github.com/rolandjitsu/git-cache-proxy/issues/96).
+`ls-refs` itself - `ref-prefix` filtering, `symrefs`/`peel`, visibility - is
+entirely `git upload-pack`'s own handling of the mirror; this proxy does not
+reimplement it. The gap this leaves: a cold mirror (not yet cloned) still
+needs a full `clone --mirror` before `ls-refs` can answer at all, even a
+request asking for one `ref-prefix`. Answering it from upstream ref metadata
+directly, without a local mirror, is deliberately out of scope here: the
+proxy's authorization and credential model is built around clone/fetch via
+the system `git` binary, and a separate direct-to-upstream metadata query
+would need its own, independently reasoned-about authorization and egress
+path rather than inheriting one meant for a different operation. See
+[issue #96](https://github.com/rolandjitsu/git-cache-proxy/issues/96).
 
 Upstream clone/fetch retries recognized transient network failures up to three
 times after the first attempt, waiting 1, 2, then 4 seconds. This includes TLS
