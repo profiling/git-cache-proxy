@@ -210,6 +210,7 @@ async fn upstream_failure_returns_bad_gateway_and_records_error() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let resp = get(st, "/missing.git/info/refs?service=git-upload-pack").await;
@@ -269,6 +270,7 @@ async fn upload_pack_upstream_failure_returns_bad_gateway() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics,
+        on_demand_fetch: false,
     };
 
     let resp = router(st)
@@ -312,6 +314,7 @@ async fn upload_pack_local_failure_is_logged_by_the_handler() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics,
+        on_demand_fetch: false,
     };
 
     let resp = router(st)
@@ -360,6 +363,7 @@ async fn unspawnable_git_is_logged_by_the_handler() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let resp = get(st, "/missing.git/info/refs?service=git-upload-pack").await;
@@ -457,6 +461,7 @@ fn state(auth: Arc<Auth>) -> AppState {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics,
+        on_demand_fetch: false,
     }
 }
 

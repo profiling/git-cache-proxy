@@ -18,7 +18,7 @@ use axum::http::{Request, StatusCode};
 use git_cache_proxy::auth::Auth;
 use git_cache_proxy::config::UpstreamCredential;
 use git_cache_proxy::evict::CacheIndex;
-use git_cache_proxy::git::{GitCache, GitConfig};
+use git_cache_proxy::git::{GitCache, GitConfig, RefreshConfig};
 use git_cache_proxy::lfs::{Lfs, LfsConfig};
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::repo::resolve;
@@ -163,6 +163,7 @@ async fn upload_pack_decodes_gzip_encoded_request() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     };
 
     // Build a minimal protocol-v2 `ls-refs` request and gzip it, exactly as a
@@ -283,6 +284,7 @@ async fn serves_want_by_sha_for_unadvertised_pull_ref() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -411,6 +413,7 @@ async fn want_by_sha_fetch_failure_is_recorded_and_degrades_gracefully() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,6 +541,7 @@ async fn want_by_sha_pins_are_capped_per_mirror() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -900,6 +904,7 @@ async fn clones_through_proxy_serves_all_refs_and_rejects_push() {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics: metrics.clone(),
+        on_demand_fetch: false,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1020,6 +1025,112 @@ async fn clones_through_proxy_serves_all_refs_and_rejects_push() {
         resp.starts_with("HTTP/1.1 403"),
         "expected 403 for receive-pack, got: {}",
         &resp[..resp.len().min(64)]
+    );
+
+    server.abort();
+}
+
+/// With `on_demand_fetch` on, `GET info/refs` advertises straight from an
+/// already-cloned mirror and never drives the `fetch_ttl` full-ref upstream
+/// fetch, even though `fetch_ttl` has elapsed. See #96.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_fetch_skips_info_refs_fetch_on_warm_mirror() {
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "hello\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    // fetch_ttl = 0 means "always fetch" on the old want_fetch=true path, so a
+    // flaky pass here would mean on_demand_fetch stopped suppressing it.
+    let cfg = GitConfig {
+        fetch_ttl: Duration::from_secs(0),
+        ..helpers::test_git_config()
+    };
+    let state = AppState {
+        cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: format!("file://{}", up.path().display()),
+                cache_root: cache.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: format!("file://{}", up.path().display()),
+        cache_root: cache.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+        on_demand_fetch: true,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    let dest = tempfile::tempdir().unwrap();
+    let clone_once = |dir: std::path::PathBuf| async move {
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg("-q")
+            .arg(format!("http://{addr}/repo.git"))
+            .arg(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .expect("spawn git clone")
+    };
+
+    // First clone: the mirror does not exist yet, so it still clones from
+    // upstream regardless of on_demand_fetch.
+    let out = clone_once(dest.path().join("checkout1")).await;
+    assert!(
+        out.status.success(),
+        "first clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        metrics.gather().contains(r#"op="clone""#),
+        "missing clone metric after first clone"
+    );
+
+    // Second clone: the mirror is warm and fetch_ttl=0 would normally force a
+    // full-ref fetch on info/refs. With on_demand_fetch, info/refs instead
+    // advertises straight from the mirror and no "fetch" op is recorded.
+    let out = clone_once(dest.path().join("checkout2")).await;
+    assert!(
+        out.status.success(),
+        "second clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.path().join("checkout2").join("README.md")).unwrap(),
+        "hello\n"
+    );
+    let scraped = metrics.gather();
+    assert!(
+        !scraped.contains(r#"op="fetch""#),
+        "on_demand_fetch should not drive a full-ref fetch on info/refs:\n{scraped}"
     );
 
     server.abort();
@@ -1555,6 +1666,417 @@ async fn upload_pack_runs_with_pack_options() {
     assert!(rpc.contains("-c pack.windowMemory=64m"), "{rpc}");
 }
 
+/// Real-entry evidence for #96: a real, independent `git clone` against the
+/// live HTTP server completes - covering `GET info/refs`, the v2 `POST
+/// ls-refs`, the `POST fetch` packfile, and the client process's own exit -
+/// before a concurrent, genuinely running background full-ref refresh
+/// (`git fetch --prune +refs/*:refs/*`, the real upstream command, merely
+/// gated by a controlled pause before it runs) releases the per-repo lock it
+/// holds for that whole refresh. This is the proof `on_demand_fetch` is
+/// supposed to give: a cache hit is not held up by unrelated same-repo
+/// upstream work. Every other git invocation (clone, advertise-refs,
+/// upload-pack, cat-file) in this test runs the unmodified system `git`,
+/// un-gated - only the one full-ref fetch command is paused, and only until
+/// this test releases it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_fetch_real_client_outruns_a_held_full_ref_refresh_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut evidence = Vec::new();
+    let t0 = std::time::Instant::now();
+    macro_rules! mark {
+        ($($arg:tt)*) => {
+            evidence.push(format!("{:>8.3}ms  {}", t0.elapsed().as_secs_f64() * 1000.0, format!($($arg)*)));
+        };
+    }
+
+    // --- A real upstream with a real commit. ---
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "hello\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+    let expected_sha = git(work.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+
+    // --- A wrapper that is real `git` for everything except one gated pause
+    // before the exact full-ref refresh command, so that command still runs
+    // for real once released - nothing about its outcome is faked. ---
+    let root = tempfile::tempdir().unwrap();
+    let gate = root.path().join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    for name in ["started", "release"] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(gate.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let wrapper = root.path().join("git-wrapper");
+    helpers::write_test_script(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'+refs/*:refs/*'*)\n    printf x > '{started}'\n    cat '{release}' >/dev/null\n    ;;\nesac\nexec git \"$@\"\n",
+            started = gate.join("started").display(),
+            release = gate.join("release").display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // --- Proxy: on_demand_fetch on, background refresh enabled with a short
+    // interval (bypassing the CLI's >=3600s floor, which exists only to bound
+    // production polling cost, not library correctness) so the real refresh
+    // loop picks up the mirror on its own, exactly as production code would. ---
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let cfg = GitConfig {
+        git_binary: wrapper.to_str().unwrap().into(),
+        // Zero so the background refresh never skips as "already fresh" right
+        // after the initial clone set `last`; `on_demand_fetch` is what keeps
+        // this from affecting a client's own GET.
+        fetch_ttl: Duration::ZERO,
+        on_demand_fetch: true,
+        refresh: Some(RefreshConfig {
+            interval: Duration::from_millis(20),
+            active_window: Duration::from_secs(86400),
+            concurrency: 1,
+        }),
+        ..helpers::test_git_config()
+    };
+    let cache = Arc::new(GitCache::new(cfg, metrics.clone(), None));
+    let state = AppState {
+        cache: cache.clone(),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: format!("file://{}", up.path().display()),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: format!("file://{}", up.path().display()),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+        on_demand_fetch: true,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    // --- First real clone: populates the mirror and (since refresh is
+    // configured) records this repo as recently used, so the background
+    // refresh loop will pick it up. ---
+    let dest = tempfile::tempdir().unwrap();
+    mark!("first real `git clone` start (populates the mirror)");
+    let out = tokio::process::Command::new("git")
+        .arg("clone")
+        .arg("-q")
+        .arg(format!("http://{addr}/repo.git"))
+        .arg(dest.path().join("checkout1"))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .expect("spawn first git clone");
+    assert!(
+        out.status.success(),
+        "first clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    mark!("first real `git clone` done");
+
+    // --- Start the real background refresh loop and wait for it to actually
+    // be blocked inside the gated full-ref fetch - i.e. holding the per-repo
+    // lock on genuine, real upstream work, not a simulation. ---
+    let _refresh_handle = cache.start_refresh();
+    mark!("waiting for the background refresh's full-ref fetch to start");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::fs::File::open(gate.join("started")),
+    )
+    .await
+    .expect("background refresh must start its full-ref fetch")
+    .unwrap()
+    .read_exact(&mut [0])
+    .await
+    .unwrap();
+    mark!("background refresh's full-ref fetch has started and is now gated (lock held)");
+
+    // --- While that lock is held, an independent real git client clones the
+    // same repo fresh: GET info/refs, POST ls-refs, POST fetch (packfile),
+    // and the client process's own exit, all for real, all while the gate
+    // above is still closed. ---
+    let before_second_clone = std::time::Instant::now();
+    mark!("second real `git clone` start (concurrent with the held lock)");
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg("-q")
+            .arg(format!("http://{addr}/repo.git"))
+            .arg(dest.path().join("checkout2"))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    )
+    .await
+    .expect("second clone must not be blocked by the held refresh lock for 5s")
+    .expect("spawn second git clone");
+    let second_clone_elapsed = before_second_clone.elapsed();
+    mark!("second real `git clone` done (client process exited), took {second_clone_elapsed:?}");
+    assert!(
+        out.status.success(),
+        "second clone must not be blocked by the held refresh lock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The proof that this was not waited on is the event-order assertion below
+    // (`before_second_clone + second_clone_elapsed < before_release`), not a
+    // wall-clock performance threshold: the 5s wrapper above is only an
+    // anti-hang bound, not evidence of anything by itself.
+
+    // Exact SHA: the concurrent clone served the real, correct commit, not a
+    // stale or substituted one.
+    let got_sha = git(&dest.path().join("checkout2"), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_eq!(got_sha, expected_sha);
+    mark!("verified exact SHA {got_sha}");
+
+    // Upstream op count: the concurrent clone must not have driven its own
+    // clone/fetch - the mirror was already warm and on_demand_fetch served it
+    // straight from the cache hit path.
+    let scraped_while_held = metrics.gather();
+
+    // --- Release the gate: the real full-ref fetch now actually runs to
+    // completion, and the refresh releases its lock. ---
+    mark!("releasing the gate: the real full-ref fetch now runs");
+    let before_release = std::time::Instant::now();
+    tokio::fs::write(gate.join("release"), b"done")
+        .await
+        .unwrap();
+    // Poll metrics for the refresh's own fetch to complete (it is a real
+    // upstream operation now that the gate is open).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if metrics
+                .gather()
+                .contains(r#"upstream_ops_total{op="fetch",repo="repo.git",result="ok"}"#)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the real full-ref fetch must complete after the gate opens");
+    let lock_released_elapsed = before_release.elapsed();
+    mark!("background refresh's full-ref fetch completed, lock released");
+
+    // The core claim: the concurrent reader's entire real-client sequence
+    // (GET + ls-refs + fetch + process exit) finished before the held lock
+    // was even released, let alone before the refresh completed.
+    assert!(
+        before_second_clone + second_clone_elapsed < before_release,
+        "the concurrent clone must finish before the gate (and lock) are released"
+    );
+
+    assert!(
+        !scraped_while_held
+            .contains(r#"upstream_ops_total{op="clone",repo="repo.git",result="ok"}"#)
+            || scraped_while_held
+                .matches(r#"op="clone",repo="repo.git",result="ok""#)
+                .count()
+                == 1,
+        "the second clone must not have driven its own upstream clone:\n{scraped_while_held}"
+    );
+
+    eprintln!(
+        "\n--- on_demand_fetch real-entry evidence ({:?} total, lock held for {:?}) ---\n{}\n",
+        t0.elapsed(),
+        lock_released_elapsed,
+        evidence.join("\n")
+    );
+
+    server.abort();
+}
+
+/// HTTP-layer regression for #96: the GET-equivalent cache-hit fast path must
+/// be driven only by which handler is serving the request, never inferred
+/// from the body being empty. A `POST .../git-upload-pack` with a zero-length
+/// body - a legitimate shape a client can send, not just `GET info/refs` -
+/// must still wait behind a held same-repo `fetch_lock` on a warm mirror with
+/// `on_demand_fetch` on, exactly as any other `POST` would. This exercises the
+/// real `router()`, not `GitCache` directly, so a regression in the HTTP
+/// entry's GET/POST wiring (not just in `ensure_fresh_leased`'s own logic)
+/// would be caught here too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_body_post_upload_pack_does_not_bypass_a_held_fetch_lock_on_warm_mirror() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "hello\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+
+    // Gate only the real full-ref refresh fetch (`+refs/*:refs/*`), exactly
+    // as in the test above - `clone --mirror` (used below to warm the mirror)
+    // does not match this pattern, so warm-up is never gated.
+    let root = tempfile::tempdir().unwrap();
+    let gate = root.path().join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    for name in ["started", "release"] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(gate.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let wrapper = root.path().join("git-wrapper");
+    helpers::write_test_script(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'+refs/*:refs/*'*)\n    printf x > '{started}'\n    cat '{release}' >/dev/null\n    ;;\nesac\nexec git \"$@\"\n",
+            started = gate.join("started").display(),
+            release = gate.join("release").display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let upstream_base = format!("file://{}", up.path().display());
+    let cfg = GitConfig {
+        git_binary: wrapper.to_str().unwrap().into(),
+        fetch_ttl: Duration::ZERO,
+        on_demand_fetch: true,
+        refresh: Some(RefreshConfig {
+            interval: Duration::from_millis(20),
+            active_window: Duration::from_secs(86400),
+            concurrency: 1,
+        }),
+        ..helpers::test_git_config()
+    };
+    let cache = Arc::new(GitCache::new(cfg, metrics.clone(), None));
+    let state = AppState {
+        cache: cache.clone(),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: upstream_base.clone(),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: upstream_base.clone(),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+        on_demand_fetch: true,
+    };
+
+    // Warm the mirror directly (equivalent to a prior real `GET info/refs`),
+    // without going through the gate: `want_fetch: true` forces the clone.
+    let repo = resolve("repo.git", &upstream_base, cache_root.path()).unwrap();
+    cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+
+    // Start the real background refresh and wait for it to actually be
+    // blocked inside the gated full-ref fetch, holding `fetch_lock` on
+    // genuine upstream work.
+    let _refresh_handle = cache.start_refresh();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::fs::File::open(gate.join("started")),
+    )
+    .await
+    .expect("background refresh must start its full-ref fetch")
+    .unwrap()
+    .read_exact(&mut [0])
+    .await
+    .unwrap();
+
+    // The empty-body POST, driven through the real router, while the lock is
+    // held. Spawned so the bounded "must still be pending" check below does
+    // not cancel the in-flight request - only polls it.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let post_state = state.clone();
+    tokio::spawn(async move {
+        let resp = router(post_state)
+            .oneshot(
+                Request::post("/repo.git/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = done_tx.send((resp.status(), std::time::Instant::now()));
+    });
+
+    let still_pending = tokio::time::timeout(Duration::from_millis(300), &mut done_rx).await;
+    assert!(
+        still_pending.is_err(),
+        "an empty-body POST must not bypass a held fetch_lock via the GET-equivalent \
+         fast path just because its body happens to be empty"
+    );
+
+    let before_release = std::time::Instant::now();
+    tokio::fs::write(gate.join("release"), b"done")
+        .await
+        .unwrap();
+
+    let (status, completed_at) = tokio::time::timeout(Duration::from_secs(10), done_rx)
+        .await
+        .expect("the POST must complete once the lock is released")
+        .unwrap();
+    assert!(
+        completed_at > before_release,
+        "the POST must not have completed before the lock was released"
+    );
+    // Any definite HTTP response proves the request was actually served (not
+    // stuck) once unblocked; the exact status of an intentionally-malformed
+    // empty upload-pack body is not this test's concern.
+    assert!(status.is_success() || status.is_server_error(), "{status}");
+}
+
 // --- Test helpers ---------------------------------------------------------
 
 /// Run a git command in `cwd` with a hermetic identity/config, asserting success.
@@ -1655,6 +2177,7 @@ async fn start_proxy_with_auth(
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

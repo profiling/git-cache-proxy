@@ -362,6 +362,7 @@ fn state(auth: Arc<Auth>) -> AppState {
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 0,
         metrics,
+        on_demand_fetch: false,
     }
 }
 
