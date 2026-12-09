@@ -499,7 +499,11 @@ impl GitCache {
     /// fresh. `body` is the client's upload-pack request (empty for `info/refs`),
     /// scanned for want-by-SHA misses - see `ensure_wanted_oids`.
     /// Refresh use is recorded after successful preparation, including TTL hits,
-    /// independently of later HTTP response or pack-stream success.
+    /// independently of later HTTP response or pack-stream success. This wrapper
+    /// has no caller context, so it always passes `is_get: false` to
+    /// `ensure_fresh_leased` - a caller that needs the GET-equivalent cache-hit
+    /// fast path (i.e. is actually serving `info/refs`) must call
+    /// `ensure_fresh_leased` directly with an explicit `is_get`. See #96.
     pub async fn ensure_fresh(
         &self,
         repo: &RepoRef,
@@ -508,7 +512,7 @@ impl GitCache {
         cred: Option<&str>,
     ) -> Result<CacheOutcome> {
         let (outcome, _lease) = self
-            .ensure_fresh_leased(repo, want_fetch, body, cred)
+            .ensure_fresh_leased(repo, want_fetch, false, body, cred)
             .await?;
         Ok(outcome)
     }
@@ -519,10 +523,18 @@ impl GitCache {
     /// variants) must use this and carry the lease through to the serve call,
     /// rather than calling `ensure_fresh` and re-deriving a lease afterwards -
     /// that gap is exactly what let `evict` race a reader before. See #96.
+    ///
+    /// `is_get` must be set by the caller's own knowledge of which HTTP
+    /// request it is serving (the HTTP layer calls this once from `info_refs`
+    /// with `is_get: true, body: &[]`, and once from `upload_pack` with
+    /// `is_get: false`) - it is never inferred from `body` being empty, since
+    /// a `POST` can legitimately arrive with an empty body too and must not
+    /// be mistaken for a `GET` on that basis. See #96.
     pub async fn ensure_fresh_leased(
         &self,
         repo: &RepoRef,
         want_fetch: bool,
+        is_get: bool,
         body: &[u8],
         cred: Option<&str>,
     ) -> Result<(CacheOutcome, MirrorLease)> {
@@ -533,13 +545,14 @@ impl GitCache {
         let owner_repo = repo.clone();
         let wants = parse_wants(body);
         // An empty `wants` set only ever means "no objects needed" for a `GET`
-        // (body is empty by construction - see `info_refs`) or a recognized v2
+        // (the caller positively says so via `is_get`) or a recognized v2
         // `command=ls-refs` request, which lists refs and never wants objects.
         // Any other empty-`wants` POST (an unrecognized command, or a `fetch`
         // that happens to carry no `want` line, e.g. a `haves`-only
-        // negotiation) is not positively known to be object-free, so it must
-        // not take the lock-free path on that basis alone. See #96.
-        let empty_wants_is_safe = body.is_empty() || is_ls_refs_command(body);
+        // negotiation, or simply an empty POST body) is not positively known
+        // to be object-free, so it must not take the lock-free path on that
+        // basis alone. See #96.
+        let empty_wants_is_safe = is_get || is_ls_refs_command(body);
         let cred = cred.map(str::to_owned);
         let result = self
             .owners
@@ -2269,11 +2282,13 @@ mod tests {
             .unwrap();
         assert!(cache.slot(&repo.name).await.fetch_lock.try_lock().is_err());
 
-        // A cache-hit (want_fetch=false, no wants, mirror already present) must
-        // not wait behind the refresh holding fetch_lock. See #96.
-        let outcome = tokio::time::timeout(
+        // A cache-hit GET (want_fetch=false, no wants, mirror already present)
+        // must not wait behind the refresh holding fetch_lock. `is_get: true`
+        // matches what `info_refs` actually passes; it is never inferred from
+        // the empty body. See #96.
+        let (outcome, _lease) = tokio::time::timeout(
             Duration::from_secs(5),
-            cache.ensure_fresh(&repo, false, b"", None),
+            cache.ensure_fresh_leased(&repo, false, true, b"", None),
         )
         .await
         .expect("cache-hit ensure_fresh must not wait on fetch_lock")
@@ -2425,7 +2440,7 @@ mod tests {
         let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
 
         let (outcome, lease) = cache
-            .ensure_fresh_leased(&repo, false, b"", None)
+            .ensure_fresh_leased(&repo, false, true, b"", None)
             .await
             .unwrap();
         assert!(matches!(outcome, CacheOutcome::Cached));
@@ -2434,11 +2449,12 @@ mod tests {
         let evict_name = repo.name.clone();
         let evict_dir = repo.cache_dir.clone();
         let evict = tokio::spawn(async move { evictor.evict(&evict_name, &evict_dir).await });
-        // Give the evictor a chance to run and block on the lease still held
-        // by this test, rather than racing the still-outstanding reader.
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        // Wait for a deterministic, observable signal that evict has actually
+        // started and reached its `readers.write()` call (it takes
+        // `fetch_lock` immediately before that, with no other await in
+        // between), rather than spinning a fixed number of `yield_now`s and
+        // hoping the scheduler ran it by then.
+        wait_until_fetch_lock_held(&cache, &repo.name).await;
         assert!(
             repo.cache_dir.join("HEAD").exists(),
             "evict must not have run while the caller's lease is held"
@@ -2512,9 +2528,9 @@ mod tests {
         let evict_name = repo.name.clone();
         let evict_dir = repo.cache_dir.clone();
         let evict = tokio::spawn(async move { evictor.evict(&evict_name, &evict_dir).await });
-        // Give the evictor a chance to run and block on the readers lock
-        // rather than racing the reader's rename.
-        tokio::task::yield_now().await;
+        // Wait for the same deterministic signal as above: evict holds
+        // `fetch_lock` only once it has reached the `readers.write()` call.
+        wait_until_fetch_lock_held(&cache, &repo.name).await;
         assert!(repo.cache_dir.join("HEAD").exists());
 
         tokio::fs::write(repo.cache_dir.join("release"), b"done")
@@ -2527,6 +2543,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!repo.cache_dir.join("HEAD").exists());
+    }
+
+    /// Block until a spawned `evict()` for `name` holds `fetch_lock`, which it
+    /// only does once it has reached its `readers.write()` call (the only
+    /// await point past the lock, with no await in between) - a deterministic
+    /// stand-in for "evict has started and is now blocked on the readers
+    /// lock", used instead of spinning a fixed count of `yield_now`s.
+    async fn wait_until_fetch_lock_held(cache: &GitCache, name: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match cache.slot(name).await.fetch_lock.try_lock() {
+                    Err(_) => return,
+                    Ok(guard) => drop(guard),
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("evict must take fetch_lock within 5s");
     }
 
     #[cfg(unix)]

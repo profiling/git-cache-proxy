@@ -493,7 +493,7 @@ async fn info_refs(
     // almost always `Cached`, which would skew the ratio).
     let lease = match st
         .cache
-        .ensure_fresh_leased(&repo, !st.on_demand_fetch, &[], cred)
+        .ensure_fresh_leased(&repo, !st.on_demand_fetch, true, &[], cred)
         .await
     {
         Ok((outcome, lease)) => {
@@ -568,7 +568,7 @@ async fn upload_pack(
     // want-by-SHA the body asks for is fetched and pinned before serving.
     let lease = match st
         .cache
-        .ensure_fresh_leased(&repo, false, &body, cred)
+        .ensure_fresh_leased(&repo, false, false, &body, cred)
         .await
     {
         Ok((_, lease)) => lease,
