@@ -434,6 +434,7 @@ fn proxy_state(addr: SocketAddr, cache: &std::path::Path, metrics: Arc<Metrics>)
         max_decoded_body: 512 * 1024 * 1024,
         max_concurrent: 8,
         metrics,
+        on_demand_fetch: false,
     }
 }
 
