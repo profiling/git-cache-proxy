@@ -226,6 +226,16 @@ pub struct Config {
     #[arg(long, env = "GITCACHEPROXY_FETCH_TTL_SECONDS", default_value_t = 10)]
     pub fetch_ttl_seconds: u64,
 
+    /// Skip the `--fetch-ttl-seconds` full-ref upstream fetch on
+    /// `GET info/refs`: advertise refs straight from the mirror (cloning it
+    /// first if missing), and leave keeping refs fresh to
+    /// `--refresh-interval-seconds` or the next `POST` that wants an
+    /// uncached SHA. A capability/ref listing then never blocks on a
+    /// same-repo full-ref fetch. Off by default: without background refresh
+    /// enabled, this is the only thing that updates a mirror's refs. See #96.
+    #[arg(long, env = "GITCACHEPROXY_ON_DEMAND_FETCH")]
+    pub on_demand_fetch: bool,
+
     /// Pause between refresh round starts; 0 disables background refresh.
     #[arg(
         long,

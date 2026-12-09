@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         pack_threads: cfg.pack_threads,
         pack_window_memory: cfg.pack_window_memory.clone(),
         refresh: cfg.refresh_config(),
+        on_demand_fetch: cfg.on_demand_fetch,
     };
 
     let metrics = Arc::new(metrics::Metrics::new());
@@ -146,6 +147,7 @@ async fn main() -> Result<()> {
         max_decoded_body: (cfg.max_decoded_body_mb as usize).saturating_mul(1024 * 1024),
         max_concurrent: cfg.max_concurrent_requests,
         metrics: metrics.clone(),
+        on_demand_fetch: cfg.on_demand_fetch,
     };
 
     // Spawn the event-driven evictor and keep its handle so shutdown can stop it
